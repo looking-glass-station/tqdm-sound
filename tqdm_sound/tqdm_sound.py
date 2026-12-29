@@ -4,23 +4,21 @@ import threading
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
 from importlib import resources
 from tqdm import tqdm
 
-try:
-    import sounddevice as sd
-except OSError:
-    # The PortAudio library is missing: progress bars still work, silently.
-    sd = None
+from tqdm_sound._mixer import Mixer, prepare
 
 
 class TqdmSound:
     """
-    Manages sound playback for progress bars without unsafe threading or I/O in callbacks.
+    Manages sound playback for progress bars.
+
+    All sounds are mixed into one audio stream, so they can overlap.
 
     Attributes:
         theme: Sound theme directory name.
@@ -80,9 +78,18 @@ class TqdmSound:
         self.click_sounds: list[Tuple[np.ndarray, int]] = []
         self.bg_data: Optional[np.ndarray] = None
         self.bg_samplerate: Optional[int] = None
-        self.bg_stream: Optional[sd.OutputStream] = None
 
         self._load_sounds()
+        self._bars: List["SoundProgressBar"] = []
+        self._bars_lock = threading.RLock()
+        self._loop_requested = False
+        self._mixer = Mixer(
+            samplerate=self.bg_samplerate,
+            background=self.bg_data,
+            is_muted=lambda: self._muted,
+            background_volume=lambda: self.background_volume,
+            on_error=self._warn_audio_error,
+        )
 
         self.last_activity_time: float = time.time()
         self.mouse_listener: Any
@@ -93,9 +100,6 @@ class TqdmSound:
         self._stop_flag: bool = False
         self._mute_thread: Optional[threading.Thread] = None
         self._start_mute_watcher()
-
-        self._bg_started: bool = False
-        self._bg_pos: int = 0
 
     def __del__(self) -> None:
         self.close()
@@ -134,6 +138,14 @@ class TqdmSound:
                 self.bg_samplerate = sr
             else:
                 self.sounds[name] = (data, sr)
+
+        # The mixer needs every sound in one format.
+        rate = self.bg_samplerate
+        self.bg_data = prepare(self.bg_data, rate, rate)
+        self.sounds = {
+            name: (prepare(data, sr, rate), rate) for name, (data, sr) in self.sounds.items()
+        }
+        self.click_sounds = [(prepare(data, sr, rate), rate) for data, sr in self.click_sounds]
 
     def _setup_activity_monitors(self) -> None:
         """
@@ -266,107 +278,54 @@ class TqdmSound:
             self._audio_warning_shown = True
             warnings.warn(f"tqdm_sound: cannot play audio: {exc}", RuntimeWarning, stacklevel=2)
 
-    def _play(
-        self,
-        data: np.ndarray,
-        samplerate: int,
-        override_volume: Optional[float] = None,
-    ) -> None:
+    def _play(self, key: str, data: np.ndarray, override_volume: Optional[float] = None) -> None:
         """
-        Play a buffer via sounddevice, respecting mute and volume.
+        Mix in a sound, respecting mute and volume.
         """
         if self._muted:
             return
         vol = self.volume if override_volume is None else override_volume
-        if vol <= 0:
-            return
-        if sd is None:
-            self._warn_audio_error(OSError("PortAudio library not found"))
-            return
-        try:
-            sd.play(data * vol, samplerate)
-        except Exception as exc:
-            self._warn_audio_error(exc)
+        if vol > 0:
+            self._mixer.play(key, data, vol)
 
-    def _mix_background_chunk(self, frames: int) -> np.ndarray:
+    def _enter_bar(self, bar: "SoundProgressBar") -> None:
         """
-        Create a background audio chunk of length frames.
+        Register a running bar. The background plays while any bar is running.
         """
-        if self.bg_data is None or self.bg_samplerate is None:
-            return np.zeros((frames,))
-        length = len(self.bg_data)
-        if self._bg_pos + frames <= length:
-            chunk = self.bg_data[self._bg_pos : self._bg_pos + frames]
-        else:
-            first_part = self.bg_data[self._bg_pos : length]
-            second_part = self.bg_data[0 : frames - (length - self._bg_pos)]
-            chunk = np.concatenate((first_part, second_part), axis=0)
-        self._bg_pos = (self._bg_pos + frames) % length
-        return chunk * self.background_volume  # type: ignore
+        with self._bars_lock:
+            self._bars.append(bar)
+            self._mixer.set_background(True)
 
-    def _start_background_loop(self) -> None:
+    def _exit_bar(self, bar: "SoundProgressBar") -> None:
         """
-        Start continuous background playback via callback.
+        Unregister a bar, handing the volumes back to the bar around it, if any.
         """
-        if self._bg_started or self.bg_data is None or self.bg_samplerate is None:
-            return
-        if sd is None:
-            self._warn_audio_error(OSError("PortAudio library not found"))
-            return
-        self._bg_pos = 0
-        channels = (
-            self.bg_data.shape[1]
-            if hasattr(self.bg_data, "ndim") and self.bg_data.ndim > 1
-            else 1
-        )
-        def callback(outdata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
-            if self._muted or self.background_volume <= 0:
-                outdata.fill(0)
-                return
-            chunk = self._mix_background_chunk(frames)
-            if channels > 1 and chunk.ndim == 1:
-                chunk = np.tile(chunk[:, None], (1, channels))
-            outdata[:] = chunk
-        try:
-            self.bg_stream = sd.OutputStream(
-                samplerate=self.bg_samplerate, channels=channels, callback=callback
-            )
-            self.bg_stream.start()
-            self._bg_started = True
-        except Exception as exc:
-            self._warn_audio_error(exc)
-            self._stop_background()
-
-    def _stop_background(self) -> None:
-        """
-        Stop background playback and reset state.
-        """
-        stream, self.bg_stream = self.bg_stream, None
-        self._bg_started = False
-        if stream:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception as exc:
-                self._warn_audio_error(exc)
+        with self._bars_lock:
+            # Compare by identity: tqdm bars compare equal by screen position.
+            self._bars = [other for other in self._bars if other is not bar]
+            if self._bars:
+                self._bars[-1]._update_volume()
+            elif not self._loop_requested:
+                self._mixer.set_background(False)
 
     def play_sound(self, sound_name: str) -> None:
         """
-        Play a named tone or start background loop.
+        Play a named tone, or loop the background until close().
 
         Args:
             sound_name: 'start', 'semi_major', 'mid', 'end', 'program_end', or 'background'.
         """
         if sound_name == "background":
-            self._start_background_loop()
+            with self._bars_lock:
+                self._loop_requested = True
+                self._mixer.set_background(True)
             return
         if self._muted:
             return
         pair = self.sounds.get(sound_name)
         if not pair:
             return
-        data, sr = pair
-        self._play(data, sr)
+        self._play(sound_name, pair[0])
 
     def play_random_click(self) -> None:
         """
@@ -374,8 +333,8 @@ class TqdmSound:
         """
         if self._muted or not self.click_sounds:
             return
-        data, sr = random.choice(self.click_sounds)
-        self._play(data, sr)
+        data, _ = random.choice(self.click_sounds)
+        self._play("click", data)
 
     def play_final_end_tone(self, volume: Optional[int] = None) -> None:
         """
@@ -389,9 +348,8 @@ class TqdmSound:
         pair = self.sounds.get("program_end")
         if not pair:
             return
-        data, sr = pair
         vol = volume / 100 if volume is not None else self.volume
-        self._play(data, sr, override_volume=vol)
+        self._play("program_end", pair[0], override_volume=vol)
 
     def progress_bar(
         self,
@@ -450,19 +408,22 @@ class TqdmSound:
 
     def close(self) -> None:
         """
-        Stop listeners, background loop, and clean up.
+        Stop listeners and the background loop, let playing sounds finish, and clean up.
         """
         if getattr(self, "mouse_listener", None) and self.mouse_listener.running:
             self.mouse_listener.stop()
         if getattr(self, "keyboard_listener", None) and self.keyboard_listener.running:
             self.keyboard_listener.stop()
-        self._stop_background()
-        self._stop_mute_watcher()
+        if hasattr(self, "_mixer"):
+            self._loop_requested = False
+            self._mixer.close()
+        if hasattr(self, "_mute_thread"):
+            self._stop_mute_watcher()
 
 
 class SoundProgressBar(tqdm):
     """
-    tqdm subclass that triggers sounds at progress<br/>milestones.
+    tqdm subclass that triggers sounds at progress milestones.
     """
 
     def __init__(
@@ -513,7 +474,7 @@ class SoundProgressBar(tqdm):
     def _play_start_sequence(self) -> None:
         """Play the start tone and background loop."""
         self.sound_manager.play_sound("start")
-        self.sound_manager.play_sound("background")
+        self.sound_manager._enter_bar(self)
         self._played_milestones = {0}
 
     def _play_iteration_milestones(self, index: int) -> None:
@@ -547,7 +508,7 @@ class SoundProgressBar(tqdm):
                 self.sound_manager.play_sound("end")
 
         time.sleep(self.end_wait)
-        self.sound_manager._stop_background()
+        self.sound_manager._exit_bar(self)
 
     def __iter__(self) -> Iterator:
         """
