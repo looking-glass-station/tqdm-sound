@@ -27,24 +27,13 @@ setup(
     url='https://github.com/looking-glass-station/tqdm_sound',
     download_url=f'https://github.com/looking-glass-station/tqdm_sound/v_{__version__}.tar.gz',
     license='MIT',
-    packages=find_packages(),
+    packages=find_packages(include=["tqdm_sound", "tqdm_sound.*"]),
     install_requires=[
-        "build~=1.2.2.post1",
-        "cffi~=1.17.1",
-        "colorama~=0.4.6",
-        "iniconfig>=1.1.1",
         "numpy>=1.26.0",
-        "packaging~=25.0",
-        "pluggy~=1.6.0",
-        "pycparser~=2.22",
-        "pynput~=1.8.1",
-        "pyproject_hooks~=1.2.0",
-        "pytest~=8.3.5",
-        "simpleaudio~=1.0.4",
-        "six~=1.17.0",
-        "sounddevice~=0.5.2",
-        "soundfile~=0.13.1",
-        "tqdm~=4.67.1"
+        "pynput>=1.8.1",
+        "sounddevice>=0.5.2",
+        "soundfile>=0.13.1",
+        "tqdm>=4.67.1",
     ],
 
     package_data={
@@ -63,7 +52,7 @@ setup(
         'tqdm',
         'progress bar',
         'progress alerts',
-        'progress sounds'
+        'progress sounds',
         'Ryoji Ikeda'
     ],
     python_requires = ">=3.9"
