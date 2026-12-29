@@ -2,15 +2,20 @@ import json
 import random
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional, Tuple
 
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
 from importlib import resources
-from pynput import keyboard, mouse
 from tqdm import tqdm
+
+try:
+    import sounddevice as sd
+except OSError:
+    # The PortAudio library is missing: progress bars still work, silently.
+    sd = None
 
 
 class TqdmSound:
@@ -54,6 +59,11 @@ class TqdmSound:
 
         self.volume = volume / 100
         self.background_volume = background_volume / 100
+        # Used by bars that do not override the volume themselves.
+        self._default_volume = self.volume
+        self._default_background_volume = self.background_volume
+        self._audio_warning_shown = False
+        self._settings_failures = 0
         self.theme = theme
         self.activity_mute_seconds = activity_mute_seconds
 
@@ -128,7 +138,23 @@ class TqdmSound:
     def _setup_activity_monitors(self) -> None:
         """
         Launch listeners to reset activity timestamp on mouse/keyboard events.
+
+        Listeners are only needed, and pynput only imported, when activity muting
+        is on. pynput cannot be imported on Linux without a display.
         """
+        self.mouse_listener = None
+        self.keyboard_listener = None
+        if not self.activity_mute_seconds:
+            return
+
+        try:
+            from pynput import keyboard, mouse
+        except ImportError as exc:
+            warnings.warn(
+                f"tqdm_sound: activity muting is unavailable: {exc}", RuntimeWarning, stacklevel=3
+            )
+            return
+
         self.mouse_listener = mouse.Listener(
             on_move=self._update_activity,
             on_click=self._update_activity,
@@ -138,9 +164,8 @@ class TqdmSound:
         self.mouse_listener.start()
         self.keyboard_listener.start()
 
-        if self.activity_mute_seconds:
-            # allow immediate sound if starting muted
-            self.last_activity_time = time.time() - self.activity_mute_seconds
+        # allow immediate sound if starting muted
+        self.last_activity_time = time.time() - self.activity_mute_seconds
 
     def _update_activity(self, *args: Any, **kwargs: Any) -> None:
         """
@@ -159,11 +184,20 @@ class TqdmSound:
         if self.dynamic_settings_file and self.dynamic_settings_file.exists():
             try:
                 cfg = json.loads(self.dynamic_settings_file.read_text())
-                if "is_muted" in cfg:
-                    return bool(cfg["is_muted"])
-                return False
-            except Exception:
-                raise "Config error"
+                if not isinstance(cfg, dict):
+                    raise ValueError("expected a JSON object")
+            except (OSError, ValueError) as exc:
+                # The file may be half-written, so keep the current state and try
+                # again on the next poll. Warn once if it stays unreadable (~1s).
+                self._settings_failures += 1
+                if self._settings_failures == 10:
+                    warnings.warn(
+                        f"tqdm_sound: cannot read {self.dynamic_settings_file}: {exc}",
+                        RuntimeWarning,
+                    )
+                return self._muted
+            self._settings_failures = 0
+            return bool(cfg.get("is_muted", False))
 
         # 2) activity-based mute
         if self.activity_mute_seconds and (time.time() - self.last_activity_time) < self.activity_mute_seconds:
@@ -204,6 +238,8 @@ class TqdmSound:
         """
         Update normalized volumes, with optional mute.
 
+        Also becomes the default for later progress bars that set no volume.
+
         Args:
             volume: Foreground volume (0-1).
             mute: If True, silence all.
@@ -212,6 +248,23 @@ class TqdmSound:
         self.volume = 0.0 if mute else volume
         if background_volume is not None:
             self.background_volume = 0.0 if mute else background_volume
+        self._default_volume = self.volume
+        self._default_background_volume = self.background_volume
+
+    def _apply_bar_volume(self, volume: float, background_volume: float) -> None:
+        """
+        Use a progress bar's volumes (0-1) without changing the defaults.
+        """
+        self.volume = volume
+        self.background_volume = background_volume
+
+    def _warn_audio_error(self, exc: Exception) -> None:
+        """
+        Report the first audio failure only; sound must never stop the caller's loop.
+        """
+        if not self._audio_warning_shown:
+            self._audio_warning_shown = True
+            warnings.warn(f"tqdm_sound: cannot play audio: {exc}", RuntimeWarning, stacklevel=2)
 
     def _play(
         self,
@@ -227,7 +280,13 @@ class TqdmSound:
         vol = self.volume if override_volume is None else override_volume
         if vol <= 0:
             return
-        sd.play(data * vol, samplerate)
+        if sd is None:
+            self._warn_audio_error(OSError("PortAudio library not found"))
+            return
+        try:
+            sd.play(data * vol, samplerate)
+        except Exception as exc:
+            self._warn_audio_error(exc)
 
     def _mix_background_chunk(self, frames: int) -> np.ndarray:
         """
@@ -251,7 +310,9 @@ class TqdmSound:
         """
         if self._bg_started or self.bg_data is None or self.bg_samplerate is None:
             return
-        self._bg_started = True
+        if sd is None:
+            self._warn_audio_error(OSError("PortAudio library not found"))
+            return
         self._bg_pos = 0
         channels = (
             self.bg_data.shape[1]
@@ -266,19 +327,28 @@ class TqdmSound:
             if channels > 1 and chunk.ndim == 1:
                 chunk = np.tile(chunk[:, None], (1, channels))
             outdata[:] = chunk
-        self.bg_stream = sd.OutputStream(
-            samplerate=self.bg_samplerate, channels=channels, callback=callback
-        )
-        self.bg_stream.start()
+        try:
+            self.bg_stream = sd.OutputStream(
+                samplerate=self.bg_samplerate, channels=channels, callback=callback
+            )
+            self.bg_stream.start()
+            self._bg_started = True
+        except Exception as exc:
+            self._warn_audio_error(exc)
+            self._stop_background()
 
     def _stop_background(self) -> None:
         """
         Stop background playback and reset state.
         """
-        if self.bg_stream:
-            self.bg_stream.stop()
-            self.bg_stream.close()
+        stream, self.bg_stream = self.bg_stream, None
         self._bg_started = False
+        if stream:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception as exc:
+                self._warn_audio_error(exc)
 
     def play_sound(self, sound_name: str) -> None:
         """
@@ -327,8 +397,8 @@ class TqdmSound:
         self,
         iterable: Iterable,
         desc: str,
-        volume: Optional[int] = 100,
-        background_volume: Optional[int] = 80,
+        volume: Optional[int] = None,
+        background_volume: Optional[int] = None,
         end_wait: float = 0.04,
         ten_percent_ticks: bool = False,
         play_end_sound: bool = True,
@@ -341,8 +411,8 @@ class TqdmSound:
         Args:
             iterable: Any iterable to track.
             desc: Progress description.
-            volume: Foreground volume percent override.
-            background_volume: Background volume percent override.
+            volume: Foreground volume percent override. Defaults to the manager's volume.
+            background_volume: Background volume percent override. Defaults to the manager's.
             end_wait: Delay after completion (sec).
             ten_percent_ticks: Enable ticks every 10%.
             play_end_sound: Plays a final tone at the end.
@@ -352,9 +422,13 @@ class TqdmSound:
         Returns:
             SoundProgressBar instance.
         """
-        vol = volume / 100 if volume is not None else self.volume
-        bg = background_volume / 100 if background_volume is not None else self.background_volume
-        self.set_volume(vol, False, bg)
+        vol = volume / 100 if volume is not None else self._default_volume
+        bg = (
+            background_volume / 100
+            if background_volume is not None
+            else self._default_background_volume
+        )
+        self._apply_bar_volume(vol, bg)
         try:
             total = len(iterable)  # type: ignore[arg-type]
         except (TypeError, AttributeError):
@@ -378,9 +452,9 @@ class TqdmSound:
         """
         Stop listeners, background loop, and clean up.
         """
-        if hasattr(self, "mouse_listener") and self.mouse_listener.running:
+        if getattr(self, "mouse_listener", None) and self.mouse_listener.running:
             self.mouse_listener.stop()
-        if hasattr(self, "keyboard_listener") and self.keyboard_listener.running:
+        if getattr(self, "keyboard_listener", None) and self.keyboard_listener.running:
             self.keyboard_listener.stop()
         self._stop_background()
         self._stop_mute_watcher()
@@ -433,9 +507,8 @@ class SoundProgressBar(tqdm):
         super().__init__(iterable=iterable, desc=desc, total=total, **kwargs)
 
     def _update_volume(self) -> None:
-        """Sync mute state to volumes."""
-        is_muted = self.sound_manager._muted
-        self.sound_manager.set_volume(self.volume, is_muted, self.background_volume)
+        """Re-apply this bar's volumes. Muting is checked separately at playback."""
+        self.sound_manager._apply_bar_volume(self.volume, self.background_volume)
 
     def _play_start_sequence(self) -> None:
         """Play the start tone and background loop."""

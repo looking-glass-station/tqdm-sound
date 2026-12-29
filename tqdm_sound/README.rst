@@ -81,15 +81,6 @@ This is just a shortcut to play ``program_end_tone.wav``:
 
    sound_monitor.play_final_end_tone(50)
 
-Play Any Sound in the Theme Directory
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Play any WAV file in the ``sounds/your_theme`` directory:
-
-.. code:: python
-
-   sound_monitor.play_sound_file('short_beep.wav', 50)
-
 Sound Files
 -----------
 
