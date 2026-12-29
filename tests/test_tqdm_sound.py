@@ -4,11 +4,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import warnings
 
+import numpy as np
 import pytest
-from tqdm_sound import tqdm_sound as module
+import soundfile as sf
+
+from tqdm_sound import _mixer
 from tqdm_sound.tqdm_sound import TqdmSound, SoundProgressBar
 
 class DummyManager:
@@ -31,8 +35,11 @@ class DummyManager:
     def play_random_click(self):
         self.calls.append(("random_click", None))
 
-    def _stop_background(self):
-        self.calls.append(("stop_background", None))
+    def _enter_bar(self, bar):
+        self.calls.append(("enter_bar", bar))
+
+    def _exit_bar(self, bar):
+        self.calls.append(("exit_bar", bar))
 
 
 def test_set_volume_mute_and_unmute():
@@ -95,7 +102,7 @@ def test_iteration_sound_sequence_and_end_behavior():
 
     # start sequence
     assert dummy.calls[0] == ("sound", "start")
-    assert dummy.calls[1] == ("sound", "background")
+    assert dummy.calls[1] == ("enter_bar", bar)
 
     # one click per iteration
     assert sum(1 for c in dummy.calls if c[0] == "random_click") == len(data)
@@ -105,7 +112,7 @@ def test_iteration_sound_sequence_and_end_behavior():
 
     # end and stop background
     assert dummy.calls[-2] == ("sound", "end")
-    assert dummy.calls[-1] == ("stop_background", None)
+    assert dummy.calls[-1] == ("exit_bar", bar)
 
 
 def test_all_ticks_semi_major_tone_flag():
@@ -127,53 +134,70 @@ def test_all_ticks_semi_major_tone_flag():
 
 
 class FakeAudio:
-    """Stands in for sounddevice, recording playback instead of making sound."""
+    """Stands in for sounddevice. Tests pull audio out with render()."""
+
+    class CallbackStop(Exception):
+        pass
 
     def __init__(self):
-        self.played = []
         self.streams = []
 
-    def play(self, data, samplerate):
-        self.played.append(data)
-
     def OutputStream(self, **kwargs):
-        stream = FakeStream(**kwargs)
-        self.streams.append(stream)
-        return stream
+        self.streams.append(FakeStream(self, **kwargs))
+        return self.streams[-1]
+
+    def render(self, blocks=1):
+        """Return the next blocks from the newest stream."""
+        return np.concatenate([self.streams[-1].next_block() for _ in range(blocks)])
+
+    def peak(self):
+        return float(abs(self.render()).max())
 
 
 class FakeStream:
-    def __init__(self, samplerate, channels, callback):
-        self.channels = channels
+    def __init__(self, audio, samplerate, blocksize, channels, dtype, callback):
+        self.audio = audio
+        self.shape = (blocksize, channels)
         self.callback = callback
+        self.active = False
+        self.closed = False
 
     def start(self):
-        pass
+        self.active = True
 
-    stop = close = start
+    def stop(self):
+        self.active = False
 
-    def peak(self):
-        out = module.np.zeros((512, self.channels), dtype="float32")
-        self.callback(out, 512, None, None)
-        return float(abs(out).max())
+    def close(self):
+        self.closed = True
+
+    def next_block(self):
+        out = np.full(self.shape, 9.0, dtype="float32")  # real buffers hold old data
+        try:
+            self.callback(out, len(out), None, None)
+        except self.audio.CallbackStop:
+            self.active = False
+        return out
 
 
 class BrokenAudio:
-    def play(self, *args, **kwargs):
-        raise RuntimeError("no output device")
+    def __init__(self):
+        self.attempts = 0
 
-    OutputStream = play
+    def OutputStream(self, **kwargs):
+        self.attempts += 1
+        raise RuntimeError("no output device")
 
 
 @pytest.fixture
 def audio(monkeypatch):
     fake = FakeAudio()
-    monkeypatch.setattr(module, "sd", fake)
+    monkeypatch.setattr(_mixer, "sd", fake)
     return fake
 
 
 @pytest.fixture
-def make_manager():
+def make_manager(audio):
     managers = []
 
     def make(**kwargs):
@@ -181,6 +205,8 @@ def make_manager():
         return managers[-1]
 
     yield make
+    for stream in audio.streams:
+        stream.active = False  # nothing pulls audio now, so close() must not wait for it
     for manager in managers:
         manager.close()
 
@@ -201,13 +227,14 @@ def write_muted(path, muted):
 
 @pytest.mark.parametrize("broken", [BrokenAudio(), None])
 def test_audio_failure_does_not_stop_loop_and_warns_once(monkeypatch, make_manager, broken):
-    monkeypatch.setattr(module, "sd", broken)
+    monkeypatch.setattr(_mixer, "sd", broken)
     manager = make_manager()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         assert list(manager.progress_bar(range(5), "x")) == [0, 1, 2, 3, 4]
     assert len([w for w in caught if "cannot play audio" in str(w.message)]) == 1
-    assert manager._bg_started is False
+    if broken:
+        assert broken.attempts == 1  # does not retry on every item
 
 
 def test_mute_watcher_survives_invalid_settings(tmp_path, make_manager):
@@ -263,19 +290,129 @@ def test_sound_returns_after_unmuting(tmp_path, audio, make_manager):
 
     bar = iter(manager.progress_bar(range(2), "x"))
     next(bar)
-    assert audio.streams[0].peak() == 0
+    assert audio.peak() == 0
     write_muted(cfg, False)
     wait_for(lambda: not manager._muted)
-    assert audio.streams[0].peak() > 0  # without waiting for the next item
+    assert audio.peak() > 0  # without waiting for the next item
 
     write_muted(cfg, True)
     wait_for(lambda: manager._muted)
     list(bar)
-    assert audio.played == []
+    assert audio.peak() == 0
     write_muted(cfg, False)
     wait_for(lambda: not manager._muted)
     manager.play_final_end_tone()
-    assert len(audio.played) == 1
+    audio.render(4)  # the tone fades in
+    assert audio.peak() > 0
+
+
+def test_sounds_overlap_instead_of_cutting_each_other_off(audio, make_manager):
+    manager = make_manager()
+    start, mid = manager.sounds["start"][0], manager.sounds["mid"][0]
+    manager.play_sound("start")
+    first = audio.render()
+    manager.play_sound("mid")
+    rest = audio.render(60)
+
+    assert np.allclose(first, start[:512])
+    expected = np.zeros_like(rest)
+    expected[: len(start) - 512] += start[512:]
+    expected[: len(mid)] += mid
+    assert np.allclose(rest, expected, atol=1e-6)
+    assert len(audio.streams) == 1
+
+
+def test_mix_never_exceeds_full_scale(audio, make_manager):
+    manager = make_manager()
+    manager.progress_bar([1], "x", volume=500)
+    for name in ("start", "end", "mid"):
+        manager.play_sound(name)
+    assert abs(audio.render(10)).max() == 1.0
+
+
+def test_fast_loop_does_not_stack_clicks(audio, make_manager):
+    manager = make_manager()
+    for _ in range(1000):
+        manager.play_random_click()
+    loudest = max(abs(data).max() for data, _ in manager.click_sounds)
+    assert 0 < audio.peak() <= loudest
+
+
+def test_nested_bar_keeps_outer_background_and_volume(audio, make_manager):
+    manager = make_manager()
+    outer = iter(manager.progress_bar(range(2), "outer", volume=60, background_volume=50))
+    next(outer)
+    list(manager.progress_bar(range(2), "inner", volume=10, background_volume=5))
+    assert (manager.volume, manager.background_volume) == (0.6, 0.5)
+
+    audio.render(60)  # let every tone finish
+    background = abs(manager.bg_data).max() * 0.5
+    assert abs(audio.render(40)).max() == pytest.approx(background, rel=1e-3)
+
+    list(outer)
+    audio.render(60)
+    assert audio.peak() == 0
+
+
+def test_stream_stops_when_idle_and_reopens(audio, make_manager):
+    manager = make_manager()
+    manager.play_sound("start")
+    audio.render(200)
+    assert audio.streams[0].active is False
+
+    manager.play_sound("start")
+    assert len(audio.streams) == 2
+    assert audio.streams[0].closed
+    assert audio.peak() > 0
+
+
+def test_lost_device_is_reopened(audio, make_manager):
+    manager = make_manager()
+    bar = iter(manager.progress_bar(range(3), "x"))
+    next(bar)
+    audio.streams[0].active = False
+    next(bar)
+    assert len(audio.streams) == 2
+    assert audio.peak() > 0
+
+
+def test_close_lets_the_final_tone_finish(audio, make_manager):
+    manager = make_manager()
+    manager.play_final_end_tone()
+    stream = audio.streams[0]
+    blocks = []
+
+    def device():
+        while not stream.closed and stream.active:
+            blocks.append(stream.next_block())
+            time.sleep(0.001)
+
+    thread = threading.Thread(target=device)
+    thread.start()
+    manager.close()
+    thread.join(timeout=5)
+    tone = manager.sounds["program_end"][0]
+    assert np.allclose(np.concatenate(blocks)[: len(tone)], tone)
+    assert stream.closed
+
+
+@pytest.mark.parametrize("shape", [(100,), (100, 1), (100, 2), (100, 6)])
+def test_prepare_converts_any_format_to_stereo(shape):
+    data = np.ones(shape, dtype="float32")
+    out = _mixer.prepare(data, 22050, 44100)
+    assert out.shape == (200, 2)
+    assert out.dtype == np.float32
+    assert np.allclose(out, 1)
+
+
+def test_custom_theme_with_mixed_formats(tmp_path, audio, make_manager):
+    names = ("start", "mid", "end", "program_end", "background")
+    for name in names:
+        sf.write(tmp_path / f"{name}_tone.wav", np.full(300, 0.1), 22050)  # mono
+    sf.write(tmp_path / "semi_major.wav", np.full((300, 2), 0.1), 48000)
+    manager = make_manager(theme=str(tmp_path))
+    assert list(manager.progress_bar(range(4), "x", ten_percent_ticks=True)) == [0, 1, 2, 3]
+    assert audio.peak() > 0
 
 
 def test_works_without_pynput():

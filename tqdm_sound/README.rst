@@ -87,6 +87,9 @@ Sound Files
 Add your own collection of sound files by adding a directory to the
 ``sounds`` folder, which will correspond to the “theme” argument.
 
+Sounds are mixed together, so they can overlap. WAV files can be mono or
+stereo and use any sample rate.
+
 Interval Sounds
 ~~~~~~~~~~~~~~~
 
