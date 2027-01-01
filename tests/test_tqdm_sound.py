@@ -327,7 +327,7 @@ def test_sounds_overlap_instead_of_cutting_each_other_off(audio, make_manager):
 
 def test_mix_never_exceeds_full_scale(audio, make_manager):
     manager = make_manager()
-    manager.progress_bar([1], "x", volume=500)
+    manager.volume = 5
     for name in ("start", "end", "mid"):
         manager.play_sound(name)
     assert abs(audio.render(10)).max() == 1.0
@@ -463,6 +463,106 @@ def test_milestones_play_when_reached():
     assert sounds(dummy.calls) == ["semi_major", "end"]
 
 
+def test_manual_updates_play_sounds():
+    dummy = DummyManager()
+    with SoundProgressBar(
+        total=100, sound_manager=dummy, end_wait=0, ten_percent_ticks=True
+    ) as bar:
+        assert sounds(dummy.calls) == ["start"]
+        dummy.calls.clear()
+        bar.update(5)
+        assert sounds(dummy.calls) == ["click"]
+        bar.update(45)
+        assert sounds(dummy.calls) == ["click", "click", "mid"]
+        bar.update(0)
+        assert len(dummy.calls) == 3
+        bar.update(50)
+        dummy.calls.clear()
+    assert sounds(dummy.calls) == ["end"]
+    assert dummy.calls[-1] == ("exit_bar", bar)
+    bar.close()
+    assert sounds(dummy.calls) == ["end"]
+
+
+def test_manual_bar_handles_fractions():
+    dummy = DummyManager()
+    bar = SoundProgressBar(total=1, sound_manager=dummy, end_wait=0)
+    for _ in range(10):
+        bar.update(0.1)  # adds up to slightly less than 1
+    bar.close()
+    assert sounds(dummy.calls)[-1] == "end"
+
+
+@pytest.mark.parametrize("total", [10, None])
+def test_unfinished_manual_bar_has_no_end_tone(total):
+    dummy = DummyManager()
+    with pytest.raises(RuntimeError):
+        with SoundProgressBar(total=total, sound_manager=dummy) as bar:
+            bar.update(3)
+            raise RuntimeError
+    assert "end" not in sounds(dummy.calls)
+    assert dummy.calls[-1] == ("exit_bar", bar)
+
+
+def test_manual_bar_without_total_ends_on_close():
+    dummy = DummyManager()
+    bar = SoundProgressBar(sound_manager=dummy, end_wait=0)
+    bar.update()
+    bar.close()
+    assert sounds(dummy.calls) == ["start", "click", "end"]
+
+
+def test_dropped_manual_bar_stops_background(audio, make_manager):
+    manager = make_manager()
+    bar = manager.progress_bar(total=10)
+    bar.update()
+    del bar
+    gc.collect()
+    assert manager._mixer._background_on is False
+
+
+def test_reset_lets_milestones_play_again():
+    dummy = DummyManager()
+    bar = SoundProgressBar(total=4, sound_manager=dummy, end_wait=0)
+    bar.update(2)
+    bar.reset()
+    dummy.calls.clear()
+    bar.update(2)
+    assert sounds(dummy.calls) == ["click", "mid"]
+    bar.close()
+
+
+def test_resumed_bar_skips_passed_milestones():
+    dummy = DummyManager()
+    bar = SoundProgressBar(
+        range(4), total=10, initial=6, sound_manager=dummy, end_wait=0, ten_percent_ticks=True
+    )
+    list(bar)
+    assert sounds(dummy.calls) == ["start"] + ["click", "semi_major"] * 4 + ["end"]
+
+
+def test_display_updates_while_iterating_add_no_sounds():
+    # with mininterval=0, tqdm calls update() itself on every item
+    dummy, bar = dummy_bar(range(4), mininterval=0, miniters=1)
+    list(bar)
+    assert sounds(dummy.calls).count("click") == 4
+
+
+def test_disabled_bar_is_silent():
+    dummy, bar = dummy_bar(range(4), disable=True)
+    assert list(bar) == [0, 1, 2, 3]
+    with SoundProgressBar(total=4, sound_manager=dummy, disable=True) as manual:
+        manual.update(4)
+    assert dummy.calls == []
+
+
+@pytest.mark.parametrize("name", ["volume", "background_volume"])
+@pytest.mark.parametrize("value", [-1, 101])
+def test_progress_bar_rejects_volume_out_of_range(make_manager, name, value):
+    with pytest.raises(ValueError):
+        make_manager().progress_bar([1], "x", **{name: value})
+
+
 def test_single_item_has_no_mid_tone():
     dummy, bar = dummy_bar([1])
     list(bar)
@@ -529,6 +629,25 @@ def test_does_not_close_while_python_exits():
         [sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=30
     )
     assert result.stdout == ""
+
+
+def test_bar_left_open_is_closed_before_python_shuts_down():
+    code = (
+        "import sys\n"
+        "from tqdm_sound.tqdm_sound import SoundProgressBar, TqdmSound\n"
+        "close = SoundProgressBar.close\n"
+        "def record(self):\n"
+        "    if not self.disable:\n"
+        "        print('finalizing' if sys.is_finalizing() else 'in time', flush=True)\n"
+        "    close(self)\n"
+        "SoundProgressBar.close = record\n"
+        "bar = TqdmSound().progress_bar(total=5)\n"
+        "bar.update()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], check=True, stdout=subprocess.PIPE, text=True, timeout=30
+    )
+    assert result.stdout == "in time\n"
 
 
 def test_failed_constructor_is_quiet(monkeypatch):

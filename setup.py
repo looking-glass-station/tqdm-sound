@@ -24,8 +24,8 @@ setup(
     description='Progress bars with sound enhancements',
     long_description=long_description,
     long_description_content_type='text/x-rst',
-    url='https://github.com/looking-glass-station/tqdm_sound',
-    download_url=f'https://github.com/looking-glass-station/tqdm_sound/v_{__version__}.tar.gz',
+    url='https://github.com/looking-glass-station/tqdm-sound',
+    download_url=f'https://github.com/looking-glass-station/tqdm-sound/archive/refs/tags/v{__version__}.tar.gz',
     license='MIT',
     packages=find_packages(include=["tqdm_sound", "tqdm_sound.*"]),
     install_requires=[

@@ -1,3 +1,4 @@
+import atexit
 import json
 import random
 import sys
@@ -43,6 +44,13 @@ def _watch_mute(ref: "weakref.ref[TqdmSound]", stop: threading.Event) -> None:
         stop.wait(0.1)
 
 
+def _percent_to_volume(name: str, percent: float) -> float:
+    """Convert a volume percentage to 0-1, rejecting values out of range."""
+    if not 0 <= percent <= 100:
+        raise ValueError(f"{name} must be between 0 and 100")
+    return percent / 100
+
+
 class TqdmSound:
     """
     Manages sound playback for progress bars.
@@ -82,13 +90,8 @@ class TqdmSound:
             ValueError: If volume parameters out of range.
             FileNotFoundError: If sound files or theme missing.
         """
-        if not 0 <= volume <= 100:
-            raise ValueError("Volume must be between 0 and 100")
-        if not 0 <= background_volume <= 100:
-            raise ValueError("Background volume must be between 0 and 100")
-
-        self._state = AudioState(background_volume / 100)
-        self.volume = volume / 100
+        self.volume = _percent_to_volume("Volume", volume)
+        self._state = AudioState(_percent_to_volume("Background volume", background_volume))
         # Used by bars that do not override the volume themselves.
         self._default_volume = self.volume
         self._default_background_volume = self.background_volume
@@ -112,7 +115,8 @@ class TqdmSound:
         self.bg_samplerate: Optional[int] = None
 
         self._load_sounds()
-        self._bars: List["SoundProgressBar"] = []
+        # Weak, so a manual bar that is dropped without close() can still end.
+        self._bars: List["weakref.ref[SoundProgressBar]"] = []
         self._bars_lock = threading.RLock()
         self._loop_requested = False
         self._mixer = Mixer(
@@ -349,7 +353,7 @@ class TqdmSound:
         Register a running bar. The background plays while any bar is running.
         """
         with self._bars_lock:
-            self._bars.append(bar)
+            self._bars.append(weakref.ref(bar))
             self._mixer.set_background(True)
 
     def _exit_bar(self, bar: "SoundProgressBar") -> None:
@@ -358,9 +362,10 @@ class TqdmSound:
         """
         with self._bars_lock:
             # Compare by identity: tqdm bars compare equal by screen position.
-            self._bars = [other for other in self._bars if other is not bar]
-            if self._bars:
-                self._bars[-1]._update_volume()
+            self._bars = [ref for ref in self._bars if ref() is not None and ref() is not bar]
+            outer = self._bars[-1]() if self._bars else None
+            if outer is not None:
+                outer._update_volume()
             elif not self._loop_requested:
                 self._mixer.set_background(False)
 
@@ -409,8 +414,8 @@ class TqdmSound:
 
     def progress_bar(
         self,
-        iterable: Iterable,
-        desc: str,
+        iterable: Optional[Iterable] = None,
+        desc: Optional[str] = None,
         volume: Optional[int] = None,
         background_volume: Optional[int] = None,
         end_wait: float = 0.04,
@@ -422,8 +427,11 @@ class TqdmSound:
         """
         Wrap an iterable in a sound-enabled tqdm and return the bar.
 
+        Without an iterable, call update() on the bar as work is done, then close()
+        it or use it in a "with" block.
+
         Args:
-            iterable: Any iterable to track.
+            iterable: Any iterable to track, or None to update the bar manually.
             desc: Progress description.
             volume: Foreground volume percent override. Defaults to the manager's volume.
             background_volume: Background volume percent override. Defaults to the manager's.
@@ -435,10 +443,15 @@ class TqdmSound:
 
         Returns:
             SoundProgressBar instance.
+
+        Raises:
+            ValueError: If volume parameters out of range.
         """
-        vol = volume / 100 if volume is not None else self._default_volume
+        vol = (
+            _percent_to_volume("Volume", volume) if volume is not None else self._default_volume
+        )
         bg = (
-            background_volume / 100
+            _percent_to_volume("Background volume", background_volume)
             if background_volume is not None
             else self._default_background_volume
         )
@@ -491,12 +504,18 @@ class TqdmSound:
 class SoundProgressBar(tqdm):
     """
     tqdm subclass that triggers sounds at progress milestones.
+
+    A disabled bar makes no sound.
     """
+
+    # Class defaults, because tqdm calls close() even if __init__ failed.
+    _manual = False  # sounds are driven by update() rather than by iterating
+    _failed = False
 
     def __init__(
         self,
-        iterable: Iterable,
-        desc: str,
+        iterable: Optional[Iterable] = None,
+        desc: Optional[str] = None,
         total: Optional[int] = None,
         volume: float = 1.0,
         background_volume: float = 1.0,
@@ -511,7 +530,7 @@ class SoundProgressBar(tqdm):
         Initialize the SoundProgressBar.
 
         Args:
-            iterable: Iterable to wrap.
+            iterable: Iterable to wrap, or None to update manually.
             desc: Description text.
             total: Total count for tqdm (optional).
             volume: Foreground volume (0-1).
@@ -532,7 +551,10 @@ class SoundProgressBar(tqdm):
         self.all_ticks_semi_major_tone = all_ticks_semi_major_tone
         self.mid_played = False
         self._played_milestones: set[int] = set()
+        self._iterating = False
         super().__init__(iterable=iterable, desc=desc, total=total, **kwargs)
+        if iterable is None and not self.disable:
+            self._start_manual()
 
     def _update_volume(self) -> None:
         """Re-apply this bar's volumes. Muting is checked separately at playback."""
@@ -542,7 +564,25 @@ class SoundProgressBar(tqdm):
         """Play the start tone and background loop."""
         self.sound_manager.play_sound("start")
         self.sound_manager._enter_bar(self)
-        self._played_milestones = {0}
+        self._skip_passed_milestones()
+
+    def _percent(self, completed: float) -> int:
+        """Whole percent complete, or 0 if the total is unknown."""
+        if not self.total:
+            return 0
+        # The small addition absorbs rounding when update() is given fractions.
+        return min(100, int(completed * 100 / self.total + 1e-9))
+
+    def _skip_passed_milestones(self) -> None:
+        """Mark the milestones up to the current position as already played."""
+        pct = self._percent(self.n)
+        self.mid_played = pct >= 50
+        self._played_milestones = set(range(0, pct + 1, 10))
+
+    def _start_manual(self) -> None:
+        """Start a bar that is driven by update()."""
+        self._manual = True
+        self._play_start_sequence()
 
     def _play_tick(self) -> None:
         """Play the sound for starting an item: semi_major or a random click."""
@@ -552,16 +592,16 @@ class SoundProgressBar(tqdm):
         else:
             self.sound_manager.play_random_click()
 
-    def _play_milestones(self, completed: int) -> None:
-        """Play the midpoint and 10% tones reached by finishing an item."""
+    def _play_milestones(self, completed: float) -> None:
+        """Play the midpoint and 10% tones reached by completing this much."""
         if not self.total:
             return
         self._update_volume()
-        pct = int(completed * 100 // self.total)
+        pct = self._percent(completed)
         if not self.mid_played and pct >= 50:
             self.mid_played = True
             self._played_milestones.add(50)
-            # A single item goes straight to 100%, where only the end tone fits.
+            # If one step goes straight to 100%, only the end tone fits.
             if pct < 100:
                 self.sound_manager.play_sound("mid")
         if self.ten_percent_ticks:
@@ -572,9 +612,56 @@ class SoundProgressBar(tqdm):
 
     def _play_end_sequence(self) -> None:
         """Play the end tone, if enabled, and wait before the background stops."""
+        self._update_volume()
         if self.play_end_sound:
             self.sound_manager.play_sound("end")
         time.sleep(self.end_wait)
+
+    def update(self, n: float = 1) -> Optional[bool]:
+        """
+        Advance the bar by n, playing a click and any milestones reached.
+
+        Inside a loop over the bar itself, only the display changes.
+        """
+        if self.disable or self._iterating:
+            return super().update(n)
+        if not self._manual:
+            self._start_manual()
+        displayed = super().update(n)
+        if n > 0:
+            self._play_tick()
+            self._play_milestones(self.n)
+        return displayed
+
+    def reset(self, total: Optional[float] = None) -> None:
+        """Return to zero, so that milestones can play again."""
+        super().reset(total)
+        self._skip_passed_milestones()
+
+    def close(self) -> None:
+        """
+        Close the bar. A manual bar also stops its sounds, after an end tone if it
+        reached its total. With no total, it counts as complete unless it failed.
+        """
+        manual, self._manual = self._manual, False
+        super().close()
+        if not manual:
+            return
+        try:
+            complete = not self.total or self._percent(self.n) >= 100
+            if complete and not self._failed:
+                self._play_end_sequence()
+        finally:
+            self.sound_manager._exit_bar(self)
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self._failed = exc_type is not None
+        super().__exit__(exc_type, exc_value, traceback)
+
+    def __del__(self) -> None:
+        # A bar dropped without close() was probably abandoned part-way.
+        self._failed = True
+        super().__del__()
 
     def __iter__(self) -> Iterator:
         """
@@ -587,13 +674,36 @@ class SoundProgressBar(tqdm):
           - end tone, unless the loop stops early
           - stop drone
         """
-        self._play_start_sequence()
+        if self.disable:
+            yield from super().__iter__()
+            return
+
+        already_started, self._manual = self._manual, False
+        self._iterating = True
+        before = self.n
+        if not already_started:
+            self._play_start_sequence()
         try:
-            for i, item in enumerate(super().__iter__()):
+            for i, item in enumerate(super().__iter__(), start=1):
                 self._play_tick()
                 yield item
-                self._play_milestones(i + 1)
+                self._play_milestones(before + i)
             self._play_end_sequence()
         finally:
+            self._iterating = False
             # Also reached when the loop breaks or raises.
             self.sound_manager._exit_bar(self)
+
+
+@atexit.register
+def _close_open_bars() -> None:
+    """
+    Close bars that are still open when the program ends.
+
+    tqdm would otherwise close them while Python is shutting down, which can crash
+    some Python versions.
+    """
+    for bar in list(tqdm._instances):
+        if isinstance(bar, SoundProgressBar):
+            bar._failed = True  # no end tone
+            bar.close()
