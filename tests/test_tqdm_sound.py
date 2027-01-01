@@ -1,12 +1,15 @@
 # tests/test_tqdm_sound.py
 
+import gc
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import types
 import warnings
+import weakref
 
 import numpy as np
 import pytest
@@ -19,7 +22,7 @@ class DummyManager:
     def __init__(self):
         # record of all calls for assertions
         self.calls = []
-        # read by SoundProgressBar._play_end_sequence()
+        # mirrors TqdmSound
         self._muted = False
         # placeholders for volume values
         self.volume = 1.0
@@ -413,6 +416,129 @@ def test_custom_theme_with_mixed_formats(tmp_path, audio, make_manager):
     manager = make_manager(theme=str(tmp_path))
     assert list(manager.progress_bar(range(4), "x", ten_percent_ticks=True)) == [0, 1, 2, 3]
     assert audio.peak() > 0
+
+
+def sounds(calls):
+    """Names of the sounds played, with clicks as "click"."""
+    return [name or "click" for kind, name in calls if kind in ("sound", "random_click")]
+
+
+def dummy_bar(items, **kwargs):
+    dummy = DummyManager()
+    bar = SoundProgressBar(
+        iterable=items, desc="x", total=len(items), sound_manager=dummy, end_wait=0, **kwargs
+    )
+    return dummy, bar
+
+
+def test_no_end_tone_after_break():
+    dummy, bar = dummy_bar(range(4))
+    for _ in bar:
+        break
+    gc.collect()
+    assert "end" not in sounds(dummy.calls)
+    assert dummy.calls[-1] == ("exit_bar", bar)
+
+
+def test_no_end_tone_after_exception():
+    dummy, bar = dummy_bar(range(4))
+    with pytest.raises(RuntimeError):
+        for _ in bar:
+            raise RuntimeError
+    gc.collect()
+    assert "end" not in sounds(dummy.calls)
+    assert dummy.calls[-1] == ("exit_bar", bar)
+
+
+def test_milestones_play_when_reached():
+    dummy, bar = dummy_bar(range(10), ten_percent_ticks=True)
+    heard = []
+    for done in bar:
+        heard.append((done, sounds(dummy.calls)))
+        dummy.calls.clear()
+    # heard[n] is what played before the body of item n, when n items were complete
+    assert heard[0] == (0, ["start", "click"])
+    assert heard[4] == (4, ["semi_major", "click"])
+    assert heard[5] == (5, ["mid", "click"])
+    assert sounds(dummy.calls) == ["semi_major", "end"]
+
+
+def test_single_item_has_no_mid_tone():
+    dummy, bar = dummy_bar([1])
+    list(bar)
+    assert sounds(dummy.calls) == ["start", "click", "end"]
+
+
+def test_unused_manager_is_cleaned_up(audio):
+    manager = TqdmSound()
+    list(manager.progress_bar(range(2), "x"))
+    for stream in audio.streams:
+        stream.active = False
+    thread, ref = manager._mute_thread, weakref.ref(manager)
+    del manager
+    wait_for(lambda: gc.collect() is not None and ref() is None)
+    wait_for(lambda: not thread.is_alive())
+    assert audio.streams[-1].closed
+
+
+def test_context_manager_closes(audio):
+    with TqdmSound() as manager:
+        assert manager._mute_thread.is_alive()
+    assert not manager._mute_thread.is_alive()
+
+
+def test_close_stops_listeners_that_are_still_starting(monkeypatch, audio):
+    class SlowListener(threading.Thread):
+        """Like a pynput listener: stop() does nothing until run() has begun."""
+
+        def __init__(self, **callbacks):
+            super().__init__(daemon=True)
+            self.running = False
+            self.stopped = threading.Event()
+
+        def run(self):
+            time.sleep(0.05)
+            self.running = True
+            self.stopped.wait()
+
+        def stop(self):
+            if self.running:
+                self.stopped.set()
+
+    backend = types.SimpleNamespace(Listener=SlowListener)
+    monkeypatch.setitem(
+        sys.modules, "pynput", types.SimpleNamespace(mouse=backend, keyboard=backend)
+    )
+    manager = TqdmSound(activity_mute_seconds=5)
+    listeners = [manager.mouse_listener, manager.keyboard_listener]
+    manager.close()
+    for listener in listeners:
+        listener.join(timeout=2)
+        assert not listener.is_alive()
+    manager.close()  # closing twice is harmless
+
+
+def test_does_not_close_while_python_exits():
+    """Waiting for a thread at that point would hang the program."""
+    code = (
+        "from tqdm_sound import TqdmSound\n"
+        "manager = TqdmSound()\n"
+        "TqdmSound.close = lambda self: print('closed', flush=True)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=30
+    )
+    assert result.stdout == ""
+
+
+def test_failed_constructor_is_quiet(monkeypatch):
+    errors = []
+    monkeypatch.setattr(sys, "unraisablehook", errors.append)
+    for kwargs in ({"volume": -1}, {"theme": "missing"}):
+        with pytest.raises((ValueError, FileNotFoundError)):
+            TqdmSound(**kwargs)
+    gc.collect()
+    assert errors == []
 
 
 def test_works_without_pynput():

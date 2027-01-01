@@ -47,6 +47,20 @@ class _Voice:
         self.position = 0
 
 
+class AudioState:
+    """
+    Settings shared with the audio and input threads.
+
+    Those threads hold this instead of the TqdmSound that owns it, so they do not
+    keep an unused TqdmSound alive.
+    """
+
+    def __init__(self, background_volume: float) -> None:
+        self.muted = False
+        self.background_volume = background_volume
+        self.last_activity_time = time.time()
+
+
 class Mixer:
     """
     Plays overlapping sounds and a looping background through one output stream.
@@ -64,14 +78,12 @@ class Mixer:
         self,
         samplerate: int,
         background: np.ndarray,
-        is_muted: Callable[[], bool],
-        background_volume: Callable[[], float],
+        state: AudioState,
         on_error: Callable[[Exception], None],
     ) -> None:
         self._samplerate = samplerate
         self._background = background
-        self._is_muted = is_muted
-        self._background_volume = background_volume
+        self._state = state
         self._on_error = on_error
 
         self._lock = threading.RLock()
@@ -179,7 +191,7 @@ class Mixer:
         """Fill one block of audio. Runs on the audio thread."""
         outdata.fill(0)
         with self._lock:
-            if self._is_muted():
+            if self._state.muted:
                 self._voices.clear()
             else:
                 self._mix(outdata, frames)
@@ -195,7 +207,7 @@ class Mixer:
     def _mix(self, outdata: np.ndarray, frames: int) -> None:
         """Add the background and every voice to outdata. The caller must hold _lock."""
         if self._background_on and len(self._background):
-            volume = self._background_volume()
+            volume = self._state.background_volume
             if volume > 0:
                 index = (self._background_position + np.arange(frames)) % len(self._background)
                 outdata += self._background[index] * volume
