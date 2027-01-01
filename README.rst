@@ -81,6 +81,20 @@ This is just a shortcut to play ``program_end_tone.wav``:
 
    sound_monitor.play_final_end_tone(50)
 
+Clean Up
+~~~~~~~~
+
+Use ``with`` to stop the background threads when you’re finished. It also
+lets the last sound finish playing:
+
+.. code:: python
+
+   with TqdmSound(theme="ryoji_ikeda") as sound_monitor:
+       for _ in sound_monitor.progress_bar(my_list, desc="Processing"):
+           time.sleep(random.uniform(.2, .5))
+
+You can also call ``sound_monitor.close()`` yourself.
+
 Sound Files
 -----------
 
@@ -102,7 +116,8 @@ Major Sounds
 
 1. ``start_tone.wav`` plays at the start of each loop.
 2. ``mid_tone.wav`` plays at the midpoint of each loop.
-3. ``end_tone.wav`` plays at the end of each loop.
+3. ``end_tone.wav`` plays at the end of each loop, unless it stops early
+   through ``break`` or an exception.
 4. ``semi_major.wav`` plays at every 10% step when
    ``ten_percent_ticks=True``.
 5. ``program_end_tone.wav`` is an optional sound that plays at the end

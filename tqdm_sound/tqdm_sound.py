@@ -1,17 +1,46 @@
 import json
 import random
+import sys
 import threading
 import time
 import warnings
+import weakref
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
 from importlib import resources
 from tqdm import tqdm
 
-from tqdm_sound._mixer import Mixer, prepare
+from tqdm_sound._mixer import AudioState, Mixer, prepare
+
+
+def _call_weakly(method: Callable) -> Callable:
+    """Wrap a bound method without keeping its object alive."""
+    ref = weakref.WeakMethod(method)
+
+    def call(*args: Any) -> None:
+        target = ref()
+        if target is not None:
+            target(*args)
+
+    return call
+
+
+def _watch_mute(ref: "weakref.ref[TqdmSound]", stop: threading.Event) -> None:
+    """
+    Background thread: update the mute state every 100ms.
+
+    Only holds the TqdmSound while checking it, so it can be garbage collected.
+    """
+    while not stop.is_set():
+        manager = ref()
+        if manager is None:
+            return
+        manager._muted = manager._compute_muted_state()
+        del manager
+        stop.wait(0.1)
 
 
 class TqdmSound:
@@ -19,6 +48,9 @@ class TqdmSound:
     Manages sound playback for progress bars.
 
     All sounds are mixed into one audio stream, so they can overlap.
+
+    Call close() when finished, or use it as a context manager. Otherwise it is
+    cleaned up once nothing refers to it.
 
     Attributes:
         theme: Sound theme directory name.
@@ -55,8 +87,8 @@ class TqdmSound:
         if not 0 <= background_volume <= 100:
             raise ValueError("Background volume must be between 0 and 100")
 
+        self._state = AudioState(background_volume / 100)
         self.volume = volume / 100
-        self.background_volume = background_volume / 100
         # Used by bars that do not override the volume themselves.
         self._default_volume = self.volume
         self._default_background_volume = self.background_volume
@@ -86,23 +118,55 @@ class TqdmSound:
         self._mixer = Mixer(
             samplerate=self.bg_samplerate,
             background=self.bg_data,
-            is_muted=lambda: self._muted,
-            background_volume=lambda: self.background_volume,
-            on_error=self._warn_audio_error,
+            state=self._state,
+            on_error=_call_weakly(self._warn_audio_error),
         )
 
-        self.last_activity_time: float = time.time()
         self.mouse_listener: Any
         self.keyboard_listener: Any
         self._setup_activity_monitors()
 
-        self._muted: bool = False
-        self._stop_flag: bool = False
+        self._stop_event = threading.Event()
         self._mute_thread: Optional[threading.Thread] = None
         self._start_mute_watcher()
 
-    def __del__(self) -> None:
+    def __enter__(self) -> "TqdmSound":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
         self.close()
+
+    def __del__(self, _is_finalizing: Callable[[], bool] = sys.is_finalizing) -> None:
+        # While Python exits, its other threads are frozen, so waiting for one to
+        # stop would hang. They end with the process anyway.
+        if not _is_finalizing():
+            self.close()
+
+    @property
+    def background_volume(self) -> float:
+        """Normalized background volume [0-1]."""
+        return self._state.background_volume
+
+    @background_volume.setter
+    def background_volume(self, value: float) -> None:
+        self._state.background_volume = value
+
+    @property
+    def last_activity_time(self) -> float:
+        """Time of the latest mouse or keyboard activity."""
+        return self._state.last_activity_time
+
+    @last_activity_time.setter
+    def last_activity_time(self, value: float) -> None:
+        self._state.last_activity_time = value
+
+    @property
+    def _muted(self) -> bool:
+        return self._state.muted
+
+    @_muted.setter
+    def _muted(self, value: bool) -> None:
+        self._state.muted = value
 
     def _load_sounds(self) -> None:
         """
@@ -167,23 +231,20 @@ class TqdmSound:
             )
             return
 
+        state = self._state
+
+        def update_activity(*args: Any) -> None:
+            state.last_activity_time = time.time()
+
         self.mouse_listener = mouse.Listener(
-            on_move=self._update_activity,
-            on_click=self._update_activity,
-            on_scroll=self._update_activity,
+            on_move=update_activity, on_click=update_activity, on_scroll=update_activity
         )
-        self.keyboard_listener = keyboard.Listener(on_press=self._update_activity)
+        self.keyboard_listener = keyboard.Listener(on_press=update_activity)
         self.mouse_listener.start()
         self.keyboard_listener.start()
 
         # allow immediate sound if starting muted
         self.last_activity_time = time.time() - self.activity_mute_seconds
-
-    def _update_activity(self, *args: Any, **kwargs: Any) -> None:
-        """
-        Record the time of latest user interaction.
-        """
-        self.last_activity_time = time.time()
 
     def _compute_muted_state(self) -> bool:
         """
@@ -218,27 +279,22 @@ class TqdmSound:
         # 3) default unmuted
         return False
 
-    def _check_muted_flag(self) -> None:
-        """
-        Background thread: update self._muted every 100ms.
-        """
-        while not self._stop_flag:
-            self._muted = self._compute_muted_state()
-            time.sleep(0.1)
-
     def _start_mute_watcher(self) -> None:
         """
         Start the thread watching for mute changes.
         """
-        self._mute_thread = threading.Thread(target=self._check_muted_flag, daemon=True)
+        self._mute_thread = threading.Thread(
+            target=_watch_mute, args=(weakref.ref(self), self._stop_event), daemon=True
+        )
         self._mute_thread.start()
 
     def _stop_mute_watcher(self) -> None:
         """
         Stop and join the mute watcher thread.
         """
-        self._stop_flag = True
-        if self._mute_thread:
+        self._stop_event.set()
+        # The watcher itself can drop the last reference to this object.
+        if self._mute_thread and self._mute_thread is not threading.current_thread():
             self._mute_thread.join(timeout=0.5)
 
     def set_volume(
@@ -373,7 +429,7 @@ class TqdmSound:
             background_volume: Background volume percent override. Defaults to the manager's.
             end_wait: Delay after completion (sec).
             ten_percent_ticks: Enable ticks every 10%.
-            play_end_sound: Plays a final tone at the end.
+            play_end_sound: Play a final tone when the loop completes.
             all_ticks_semi_major_tone: Play 'semi_major' on every tick instead of random clicks.
             **tqdm_kwargs: Additional tqdm args.
 
@@ -406,14 +462,25 @@ class TqdmSound:
         common.update(tqdm_kwargs)
         return SoundProgressBar(**common)
 
+    @staticmethod
+    def _stop_listener(listener: Any) -> None:
+        """
+        Stop a pynput listener, which ignores stop() until its thread is running.
+        """
+        deadline = time.monotonic() + 0.5
+        while listener.is_alive() and not listener.running and time.monotonic() < deadline:
+            time.sleep(0.001)
+        listener.stop()
+
     def close(self) -> None:
         """
         Stop listeners and the background loop, let playing sounds finish, and clean up.
         """
-        if getattr(self, "mouse_listener", None) and self.mouse_listener.running:
-            self.mouse_listener.stop()
-        if getattr(self, "keyboard_listener", None) and self.keyboard_listener.running:
-            self.keyboard_listener.stop()
+        for name in ("mouse_listener", "keyboard_listener"):
+            listener = getattr(self, name, None)
+            if listener is not None:
+                setattr(self, name, None)
+                self._stop_listener(listener)
         if hasattr(self, "_mixer"):
             self._loop_requested = False
             self._mixer.close()
@@ -477,53 +544,56 @@ class SoundProgressBar(tqdm):
         self.sound_manager._enter_bar(self)
         self._played_milestones = {0}
 
-    def _play_iteration_milestones(self, index: int) -> None:
-        """
-        On each iteration, play either semi_major or a random click,
-        plus midpoint and 10% milestones.
-        """
+    def _play_tick(self) -> None:
+        """Play the sound for starting an item: semi_major or a random click."""
         self._update_volume()
         if self.all_ticks_semi_major_tone:
             self.sound_manager.play_sound("semi_major")
         else:
             self.sound_manager.play_random_click()
+
+    def _play_milestones(self, completed: int) -> None:
+        """Play the midpoint and 10% tones reached by finishing an item."""
         if not self.total:
             return
-        pct = int((index + 1) / self.total * 100)
+        self._update_volume()
+        pct = int(completed * 100 // self.total)
         if not self.mid_played and pct >= 50:
-            self.sound_manager.play_sound("mid")
             self.mid_played = True
             self._played_milestones.add(50)
+            # A single item goes straight to 100%, where only the end tone fits.
+            if pct < 100:
+                self.sound_manager.play_sound("mid")
         if self.ten_percent_ticks:
             tick = (pct // 10) * 10
-            if tick not in self._played_milestones and pct >= tick:
+            if tick not in self._played_milestones:
                 self.sound_manager.play_sound("semi_major")
                 self._played_milestones.add(tick)
 
     def _play_end_sequence(self) -> None:
-        """Play the end tone and stop background loop."""
+        """Play the end tone, if enabled, and wait before the background stops."""
         if self.play_end_sound:
-            # bug
-            if not self.sound_manager._muted:
-                self.sound_manager.play_sound("end")
-
+            self.sound_manager.play_sound("end")
         time.sleep(self.end_wait)
-        self.sound_manager._exit_bar(self)
 
     def __iter__(self) -> Iterator:
         """
         Iterate with sound callbacks:
           - start tone
           - background drone
-          - click per iteration or semi_major
-          - mid-tone at 50%
-          - optional ticks every 10%
-          - end tone and stop drone
+          - click or semi_major as each item starts
+          - mid-tone once 50% is complete
+          - optional ticks as each 10% is completed
+          - end tone, unless the loop stops early
+          - stop drone
         """
         self._play_start_sequence()
         try:
             for i, item in enumerate(super().__iter__()):
-                self._play_iteration_milestones(i)
+                self._play_tick()
                 yield item
-        finally:
+                self._play_milestones(i + 1)
             self._play_end_sequence()
+        finally:
+            # Also reached when the loop breaks or raises.
+            self.sound_manager._exit_bar(self)

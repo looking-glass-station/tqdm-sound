@@ -35,3 +35,6 @@ jobs:
     - name: Build
       run: | 
            python -m build
+    - name: Test
+      run: |
+           python -m pytest
