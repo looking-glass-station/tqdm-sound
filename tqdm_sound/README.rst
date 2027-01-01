@@ -72,6 +72,21 @@ seconds after mouse/keyboard activity:
    for _ in progress_one:
        time.sleep(random.uniform(.2, .5))
 
+Manual Updates
+~~~~~~~~~~~~~~
+
+Leave out the iterable to update the bar yourself, as in TQDM. Each
+``update()`` plays a click, plus any milestone it reaches:
+
+.. code:: python
+
+   with sound_monitor.progress_bar(total=100, desc="Downloading") as bar:
+       for _ in range(10):
+           time.sleep(.3)
+           bar.update(10)
+
+Pass ``disable=True`` to hide a bar and silence its sounds.
+
 Play Final Sound
 ~~~~~~~~~~~~~~~~
 
